@@ -3,77 +3,25 @@ import { draw } from '../map/leafletMap';
 import { esc, S, toast } from '../state/store';
 import { active } from './routing';
 import { getRouteDailyPin, isDriverSessionAuthenticated, persistDriverSession, verifyDriverPin } from './auth';
+import {
+  getCachedFirebaseIdToken,
+  getValidFirebaseIdToken,
+  isFirebaseAuthConfigured,
+  startFirebaseTokenAutoRefresh
+} from './firebaseAuth';
 import { isDailyRoutesConfirmed } from './dailyShift';
 
 declare const L: any;
 
-export interface TruckTelemetry {
-  truckId: string;
-  routeId: number;
-  routeName: string;
-  routeColor: string;
-  vehiclePlate: string;
-  driverName: string;
-  lat: number;
-  lng: number;
-  speedKmh: number;
-  heading: number | null;
-  accuracy: number | null;
-  status: 'en_ruta' | 'entregando' | 'detenido' | 'completado';
-  statusNote?: string;
-  statusSince?: number;
-  currentStopIndex: number;
-  totalStops: number;
-  completedStopIds: number[];
-  nextStopClient?: string;
-  nextStopAddress?: string;
-  updatedAt: number;
-  source: 'gps_movil' | 'demo_gps';
-  trail?: Array<{ lat: number; lng: number; ts: number }>;
-  eventLog?: Array<{ time: string; text: string; status: string }>;
-}
+export * from './telemetry/types';
+export * from './telemetry/navigation';
+export * from './telemetry/dateUtils';
+export * from './telemetry/offlineQueue';
 
-// Estado en memoria sincronizado con el servidor WebSocket
-export const telemetryState = {
-  trucks: new Map<string, TruckTelemetry>(),
-  wsConnected: false,
-  followingTruckId: null as string | null,
-  activeRightTab: 'controls' as 'controls' | 'office' | 'driver',
-  // Modo Exclusivo Conductor (bloquea paneles de edición del coordinador)
-  isDriverExclusiveMode: false,
-  isDriverLockedByUrl: false,
-  // Casilla de seguridad del Administrador (false = bloqueado en modo solo lectura para evitar errores)
-  adminOverrideUnlocked: false,
-  // Disposición móvil para el conductor (< 768px): 'split' (mapa arriba + lista abajo) | 'list' (solo entregas) | 'map' (solo mapa)
-  mobileDriverLayout: 'split' as 'split' | 'list' | 'map',
-  // Estado del transmisor móvil del conductor
-  driverWatchId: null as number | null,
-  driverIntervalId: null as any,
-  driverUiTickerId: null as any,
-  driverIsTransmitting: false,
-  driverSelectedRouteId: 0,
-  driverPlate: 'JMR-101',
-  driverName: 'Conductor Ruta 1',
-  driverStatus: 'en_ruta' as 'en_ruta' | 'entregando' | 'detenido' | 'completado',
-  driverStatusNote: 'En tránsito hacia próximo cliente',
-  driverStatusSince: Date.now(),
-  driverIntervalSec: 10,
-  driverLastCoords: null as {
-    lat: number;
-    lng: number;
-    speedKmh: number;
-    heading: number | null;
-    accuracy: number | null;
-  } | null,
-  driverGpsHardwareState: 'idle' as 'idle' | 'active' | 'disabled_on_device' | 'permission_denied' | 'searching',
-  driverPacketsSent: 0,
-  driverLastSentAt: 0,
-  driverCompletedStops: new Set<number>(),
-  driverEventLog: [] as Array<{ time: string; text: string; status: string }>,
-  // Transmisor de prueba sobre trazado OSRM
-  fleetDemoTimer: null as any,
-  fleetDemoActive: false
-};
+import { TruckTelemetry, telemetryState, BitacoraEntry } from './telemetry/types';
+import { getGoogleMapsNavigationUrl, getWazeNavigationUrl } from './telemetry/navigation';
+import { getTodayDateKey, getYesterdayDateKey, nowTimeStr, formatDurationMinSec, formatTimeAgo } from './telemetry/dateUtils';
+import { saveDriverCompletedStopsToLocal, loadDriverCompletedStopsFromLocal, enqueueOfflineTelemetry, flushOfflineTelemetryQueue } from './telemetry/offlineQueue';
 
 let wsClient: WebSocket | null = null;
 let reconnectTimer: any = null;
@@ -82,10 +30,6 @@ let mapTelemetryLayer: any = null;
 let mapCompletedStopsLayer: any = null;
 const truckMarkersMap = new Map<string, { marker: any; trailLine: any }>();
 
-function nowTimeStr(): string {
-  const d = new Date();
-  return d.toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-}
 
 export function isDriverActionLocked(): boolean {
   // Si el usuario abrió la app mediante el link directo de conductor (?modo=conductor), es el chofer real -> controles habilitados.
@@ -119,72 +63,43 @@ export function getFirebaseDatabaseUrl(): string {
   return '';
 }
 
-export function getFirebaseAuthSecret(): string {
-  if (typeof window !== 'undefined' && (window as any).__APP_CONFIG__?.FIREBASE_AUTH_SECRET) {
-    return (window as any).__APP_CONFIG__.FIREBASE_AUTH_SECRET;
-  }
-  try {
-    if ((import.meta as any).env?.VITE_FIREBASE_AUTH_SECRET) {
-      return (import.meta as any).env.VITE_FIREBASE_AUTH_SECRET;
-    }
-  } catch (_e) {}
-  return '';
+let firebaseAuthCooldownUntil = 0;
+let firebaseAuthWarningLogged = false;
+
+export function isFirebaseAuthCoolingDown(): boolean {
+  return Date.now() < firebaseAuthCooldownUntil;
 }
 
-let firebaseAuthDisabled = false;
+export function resetFirebaseCooldown(): void {
+  firebaseAuthCooldownUntil = 0;
+  firebaseAuthWarningLogged = false;
+}
 
-export function buildFirebaseUrl(endpoint: string): string {
-  if (firebaseAuthDisabled) return '';
+export function buildFirebaseUrl(endpoint: string, explicitToken?: string | null): string {
+  // Pausa temporal recuperable: no bloquea permanentemente la aplicación si ocurre un error temporal
+  if (Date.now() < firebaseAuthCooldownUntil) return '';
   const fbUrl = getFirebaseDatabaseUrl();
   if (!fbUrl) return '';
   const cleanUrl = fbUrl.replace(/\/+$/, '');
-  const secret = getFirebaseAuthSecret();
+  const idToken = explicitToken !== undefined ? (explicitToken || '') : getCachedFirebaseIdToken();
   const sep = endpoint.includes('?') ? '&' : '?';
-  const authParam = secret ? `${sep}auth=${encodeURIComponent(secret)}` : '';
+  const authParam = idToken ? `${sep}auth=${encodeURIComponent(idToken)}` : '';
   return `${cleanUrl}${endpoint}${authParam}`;
 }
 
 export function handleFirebaseResponseStatus(status: number): void {
   if (status === 401 || status === 403) {
-    if (!firebaseAuthDisabled) {
-      firebaseAuthDisabled = true;
+    // Cooldown temporal de 35s para evitar inundación de peticiones, reintentando automáticamente después
+    firebaseAuthCooldownUntil = Date.now() + 35000;
+    if (!firebaseAuthWarningLogged) {
+      firebaseAuthWarningLogged = true;
       console.warn(
-        '[Firebase] Acceso a la base de datos no autorizado (401/403). La sincronización en la nube se ha pausado para evitar saturación de consola. Para reactivarla, agrega VITE_FIREBASE_AUTH_SECRET en Vercel o ajusta las reglas de seguridad en Firebase Console.'
+        '[Firebase RTDB] Código 401/403 (No autorizado). Pausando sincronización por 35s. Configura VITE_FIREBASE_API_KEY y habilita Email/Password + Anonymous en Firebase Console.'
       );
     }
   }
 }
 
-export function getTodayDateKey(): string {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-export function getYesterdayDateKey(): string {
-  const d = new Date();
-  d.setDate(d.getDate() - 1);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-export interface BitacoraEntry {
-  id: string;
-  date: string;
-  time: string;
-  routeId: number;
-  routeName: string;
-  vehiclePlate: string;
-  driverName: string;
-  status: string;
-  completedStopsCount: number;
-  totalStops: number;
-  text: string;
-}
 
 export function saveBitacoraRecord(entry: Omit<BitacoraEntry, 'id' | 'date'>): void {
   const dateKey = getTodayDateKey();
@@ -268,23 +183,56 @@ export function purgeOldBitacoraRecords(): void {
 }
 
 export function syncTruckToCloud(truck: TruckTelemetry): void {
-  const today = getTodayDateKey();
-  const targetUrl = buildFirebaseUrl(`/telemetria/${today}/${truck.truckId}.json`);
-  if (!targetUrl) return;
-  fetch(targetUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(truck)
-  })
-    .then(r => {
-      if (!r.ok) handleFirebaseResponseStatus(r.status);
+  const fbUrl = getFirebaseDatabaseUrl();
+  if (!fbUrl) return;
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    enqueueOfflineTelemetry(truck);
+    return;
+  }
+
+  const doPut = (token?: string | null) => {
+    const today = getTodayDateKey();
+    const targetUrl = buildFirebaseUrl(`/telemetria/${today}/${truck.truckId}.json`, token);
+    if (!targetUrl) {
+      // En pausa temporal tras 401/403: encolar para no perder el paquete
+      enqueueOfflineTelemetry(truck);
+      return;
+    }
+
+    fetch(targetUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(truck)
     })
-    .catch(() => {});
+      .then(r => {
+        if (!r.ok) {
+          handleFirebaseResponseStatus(r.status);
+          enqueueOfflineTelemetry(truck);
+        }
+      })
+      .catch(() => {
+        enqueueOfflineTelemetry(truck);
+      });
+  };
+
+  const cachedToken = getCachedFirebaseIdToken();
+  if (!cachedToken && isFirebaseAuthConfigured()) {
+    getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+      .then(tok => doPut(tok))
+      .catch(() => enqueueOfflineTelemetry(truck));
+    return;
+  }
+
+  doPut(cachedToken || undefined);
 }
 
 export async function pullTelemetryFromCloud(): Promise<void> {
   const today = getTodayDateKey();
-  const targetUrl = buildFirebaseUrl(`/telemetria/${today}.json`);
+  const token = isFirebaseAuthConfigured()
+    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+    : undefined;
+  const targetUrl = buildFirebaseUrl(`/telemetria/${today}.json`, token);
   if (!targetUrl) return;
   try {
     const res = await fetch(targetUrl);
@@ -292,11 +240,25 @@ export async function pullTelemetryFromCloud(): Promise<void> {
       handleFirebaseResponseStatus(res.status);
       return;
     }
+    // Si la conexión con Firebase respondió OK, vaciar cualquier entrega pendiente en cola offline
+    flushOfflineTelemetryQueue(syncTruckToCloud);
     const data = await res.json();
     if (data && typeof data === 'object') {
+      const now = Date.now();
+      const maxAgeMs = 14 * 60 * 60 * 1000; // 14 horas máx de vigencia para jornada Cendis
       let changed = false;
+
       Object.values(data).forEach((truck: any) => {
         if (truck && truck.truckId) {
+          // Descartar registros con más de 14h de antigüedad (residuos de pruebas o días anteriores)
+          if (truck.updatedAt && (now - truck.updatedAt) > maxAgeMs) return;
+
+          // En modo Coordinador, si hay rutas cargadas, ignorar camiones de rutas que no existen en el plan
+          if (!telemetryState.isDriverExclusiveMode && S.routes && S.routes.length > 0) {
+            const existsInPlan = S.routes.some((r: any) => r.id === truck.routeId);
+            if (!existsInPlan) return;
+          }
+
           const local = telemetryState.trucks.get(truck.truckId);
           if (!local || (truck.updatedAt && truck.updatedAt >= (local.updatedAt || 0))) {
             telemetryState.trucks.set(truck.truckId, truck);
@@ -304,6 +266,10 @@ export async function pullTelemetryFromCloud(): Promise<void> {
           }
         }
       });
+
+      // Purgar camiones huérfanos locales que ya no corresponden a la sesión activa
+      purgeStaleTelemetryRecords();
+
       if (changed) {
         if (!telemetryState.driverIsTransmitting) {
           syncLocalDriverStateFromLiveTruck(telemetryState.driverSelectedRouteId);
@@ -322,7 +288,10 @@ export async function pullTelemetryFromCloud(): Promise<void> {
 
 export async function syncActiveRoutesFromCloud(targetDate?: string): Promise<boolean> {
   const dateKey = targetDate || getTodayDateKey();
-  const routesUrl = buildFirebaseUrl(`/rutas_activas/${dateKey}.json`);
+  const token = isFirebaseAuthConfigured()
+    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+    : undefined;
+  const routesUrl = buildFirebaseUrl(`/rutas_activas/${dateKey}.json`, token);
   if (!routesUrl) return false;
   try {
     const res = await fetch(routesUrl);
@@ -404,16 +373,6 @@ export function updateDriverRouteSyncLoaderNotFound(dateKey: string, routeId: nu
   `;
 }
 
-export function getGoogleMapsNavigationUrl(stop: any): string {
-  if (!stop) return 'https://maps.google.com';
-  const lat = Number(stop.lat);
-  const lng = Number(stop.lng);
-  if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
-    return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving&dir_action=navigate`;
-  }
-  const addrClean = `${stop.direccion || ''}, ${stop.ciudad || 'Bogotá'}, Colombia`;
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addrClean)}`;
-}
 
 export async function downloadBitacoraReport(day: string = 'hoy'): Promise<void> {
   const targetDate = day === 'ayer' ? getYesterdayDateKey() : getTodayDateKey();
@@ -543,7 +502,15 @@ export function addDriverLogEvent(text: string, status = telemetryState.driverSt
 
 function syncLocalDriverStateFromLiveTruck(routeId: number): void {
   const truck = telemetryState.trucks.get(`ruta-${routeId + 1}`);
-  if (!truck) return;
+
+  // Si aún no hay reporte en memoria/nube, hidratar solo desde respaldo local si el set local está vacío
+  if (!truck) {
+    if (telemetryState.driverCompletedStops.size === 0) {
+      const locallySaved = loadDriverCompletedStopsFromLocal(routeId);
+      locallySaved.forEach(id => telemetryState.driverCompletedStops.add(id));
+    }
+    return;
+  }
 
   telemetryState.driverPlate = truck.vehiclePlate || `JMR-${101 + routeId}`;
   telemetryState.driverName = truck.driverName || `Conductor Ruta ${routeId + 1}`;
@@ -551,8 +518,14 @@ function syncLocalDriverStateFromLiveTruck(routeId: number): void {
   if (truck.statusNote) telemetryState.driverStatusNote = truck.statusNote;
   if (truck.statusSince) telemetryState.driverStatusSince = truck.statusSince;
 
-  if (Array.isArray(truck.completedStopIds)) {
+  // Respetar el estado más reciente: si el chofer ya hizo cambios locales más nuevos, no sobrescribir ni resucitar entregas reabiertas
+  const cloudIsNewer = !telemetryState.driverLastSentAt || (truck.updatedAt || 0) > telemetryState.driverLastSentAt;
+  if (Array.isArray(truck.completedStopIds) && cloudIsNewer) {
     telemetryState.driverCompletedStops = new Set<number>(truck.completedStopIds);
+    saveDriverCompletedStopsToLocal(routeId, telemetryState.driverCompletedStops);
+  } else if (telemetryState.driverCompletedStops.size === 0) {
+    const locallySaved = loadDriverCompletedStopsFromLocal(routeId);
+    locallySaved.forEach(id => telemetryState.driverCompletedStops.add(id));
   }
   if (Array.isArray(truck.eventLog) && truck.eventLog.length > 0) {
     telemetryState.driverEventLog = [...truck.eventLog];
@@ -568,12 +541,6 @@ function syncLocalDriverStateFromLiveTruck(routeId: number): void {
   }
 }
 
-function formatDurationMinSec(sinceMs: number): string {
-  const totalSec = Math.max(0, Math.floor((Date.now() - (sinceMs || Date.now())) / 1000));
-  const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
-  const ss = String(totalSec % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
-}
 
 function ensureTelemetryMapLayer(): any {
   if (!S.map) return null;
@@ -597,14 +564,6 @@ function getRouteColorById(routeId: number): string {
   return S.colors[routeId % S.colors.length] || '#EA580C';
 }
 
-function formatTimeAgo(ts: number): string {
-  if (!ts) return 'sin señal';
-  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (sec < 5) return 'ahora mismo';
-  if (sec < 60) return `hace ${sec}s`;
-  const min = Math.floor(sec / 60);
-  return `hace ${min}m`;
-}
 
 function getStatusBadgeHtml(status: TruckTelemetry['status']): string {
   switch (status) {
@@ -655,14 +614,46 @@ export function renderCompletedStopsBadgesOnMap(): void {
   });
 }
 
+export function purgeStaleTelemetryRecords(): void {
+  const now = Date.now();
+  const maxAgeMs = 14 * 60 * 60 * 1000; // 14 horas máx
+  const activeRouteIds = new Set((S.routes || []).map((r: any) => r.id));
+
+  const toDelete: string[] = [];
+  telemetryState.trucks.forEach((truck, truckId) => {
+    // 1. Descartar si tiene más de 14 horas sin reporte (obsoleto de días o pruebas anteriores)
+    if (truck.updatedAt && (now - truck.updatedAt) > maxAgeMs) {
+      toDelete.push(truckId);
+      return;
+    }
+    // 2. En modo Coordinador con rutas cargadas, descartar si la ruta no existe en la planificación actual
+    if (!telemetryState.isDriverExclusiveMode && S.routes && S.routes.length > 0) {
+      if (!activeRouteIds.has(truck.routeId)) {
+        toDelete.push(truckId);
+        return;
+      }
+    }
+  });
+
+  toDelete.forEach(id => {
+    telemetryState.trucks.delete(id);
+    const entry = truckMarkersMap.get(id);
+    if (entry) {
+      if (mapTelemetryLayer) {
+        if (entry.marker && mapTelemetryLayer.hasLayer(entry.marker)) mapTelemetryLayer.removeLayer(entry.marker);
+        if (entry.trailLine && mapTelemetryLayer.hasLayer(entry.trailLine)) mapTelemetryLayer.removeLayer(entry.trailLine);
+      }
+      truckMarkersMap.delete(id);
+    }
+  });
+}
+
 export function renderTelemetryOnMap(): void {
   if (!S.map) return;
   const layer = ensureTelemetryMapLayer();
   if (!layer) return;
 
-  const currentIds = new Set<string>();
-
-  // Si el Coordinador no tiene rutas cargadas en memoria, limpiar todo marcador huérfano y salir
+  // Si el Coordinador no tiene rutas cargadas en memoria, limpiar capas del mapa sin destruir caché recién descargada
   if (!telemetryState.isDriverExclusiveMode) {
     if (!S.routes || !S.routes.length) {
       layer.clearLayers();
@@ -671,8 +662,16 @@ export function renderTelemetryOnMap(): void {
     }
   }
 
+  // Purgar camiones huérfanos antes de redibujar la capa
+  purgeStaleTelemetryRecords();
+
+  const currentIds = new Set<string>();
+  const now = Date.now();
+  const maxAgeMs = 14 * 60 * 60 * 1000;
+
   telemetryState.trucks.forEach((truck) => {
     if (!Number.isFinite(truck.lat) || !Number.isFinite(truck.lng)) return;
+    if (truck.updatedAt && (now - truck.updatedAt) > maxAgeMs) return;
 
     // En modo exclusivo conductor: mostrar únicamente el camión de su propia ruta
     if (telemetryState.isDriverExclusiveMode) {
@@ -946,16 +945,15 @@ export function copyDriverLinkForRoute(routeId: number): void {
   const plate = `JMR-${101 + routeId}`;
   const dateKey = getTodayDateKey();
   const pin = getRouteDailyPin(routeId, dateKey);
-  const plateDigits = String(101 + routeId);
-  const url = `${window.location.origin}${window.location.pathname}?modo=conductor&ruta=${routeId + 1}&placa=${encodeURIComponent(plate)}&fecha=${dateKey}&pin=${pin}&bloqueado=1`;
+  const url = `${window.location.origin}${window.location.pathname}?modo=conductor&ruta=${routeId + 1}&placa=${encodeURIComponent(plate)}&fecha=${dateKey}&bloqueado=1`;
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(url).then(() => {
-      toast(`📲 Link del Conductor copiado. PIN de acceso: ${pin} (o placa ${plateDigits}).`, 'success');
+      toast(`📲 Link copiado (sin PIN en URL por seguridad). Comparte el PIN diario aparte: ${pin}`, 'success');
     }).catch(() => {
-      toast(`Enlace del conductor: ${url} (PIN: ${pin} / Placa: ${plateDigits})`, 'info');
+      toast(`Enlace del conductor: ${url} · PIN diario: ${pin}`, 'info');
     });
   } else {
-    toast(`Enlace del conductor: ${url} (PIN: ${pin} / Placa: ${plateDigits})`, 'info');
+    toast(`Enlace del conductor: ${url} · PIN diario: ${pin}`, 'info');
   }
 }
 
@@ -1131,7 +1129,7 @@ export function showDriverPinGate(routeId: number, plate: string, dateKey: strin
       </form>
 
       <div class="text-[10px] text-slate-500 pt-2 border-t border-slate-800">
-        ¿No tienes el PIN? Solicítalo a Central Cendis Siberia o introduce los números de tu placa.
+        ¿No tienes el PIN? Solicítalo a Central Cendis Siberia.
       </div>
     </div>
   `;
@@ -1433,6 +1431,7 @@ function buildDriverTelemetrySnapshot(): Partial<TruckTelemetry> & { truckId: st
 }
 
 let driverGpsHardwareWatchdogId: any = null;
+let driverGpsOverlayAutoPoller: any = null;
 
 export function syncDriverGpsBlockingOverlay(): void {
   const overlayId = 'driverGpsBlockedOverlay';
@@ -1440,6 +1439,10 @@ export function syncDriverGpsBlockingOverlay(): void {
 
   // Solo aplica en la terminal exclusiva del conductor
   if (!telemetryState.isDriverExclusiveMode) {
+    if (driverGpsOverlayAutoPoller) {
+      clearInterval(driverGpsOverlayAutoPoller);
+      driverGpsOverlayAutoPoller = null;
+    }
     if (overlay) overlay.remove();
     return;
   }
@@ -1451,6 +1454,10 @@ export function syncDriverGpsBlockingOverlay(): void {
     telemetryState.driverGpsHardwareState === 'permission_denied';
 
   if (!isGpsProblem) {
+    if (driverGpsOverlayAutoPoller) {
+      clearInterval(driverGpsOverlayAutoPoller);
+      driverGpsOverlayAutoPoller = null;
+    }
     if (overlay) overlay.remove();
     return;
   }
@@ -1462,6 +1469,42 @@ export function syncDriverGpsBlockingOverlay(): void {
     document.body.appendChild(overlay);
   }
 
+  // Auto-verificador reactivo: consulta el GPS cada 2.5s para desbloquear automáticamente apenas el chofer encienda el GPS
+  if (!driverGpsOverlayAutoPoller && typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+    driverGpsOverlayAutoPoller = setInterval(() => {
+      if (!telemetryState.isDriverExclusiveMode) {
+        if (driverGpsOverlayAutoPoller) {
+          clearInterval(driverGpsOverlayAutoPoller);
+          driverGpsOverlayAutoPoller = null;
+        }
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          telemetryState.driverGpsHardwareState = 'active';
+          telemetryState.driverLastCoords = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            speedKmh: Math.round((pos.coords.speed || 0) * 3.6),
+            heading: pos.coords.heading,
+            accuracy: pos.coords.accuracy
+          };
+          if (driverGpsOverlayAutoPoller) {
+            clearInterval(driverGpsOverlayAutoPoller);
+            driverGpsOverlayAutoPoller = null;
+          }
+          const el = document.getElementById(overlayId);
+          if (el) el.remove();
+          startDriverGpsTransmission(true);
+          toast('🟢 ¡GPS del celular encendido y verificado automáticamente!', 'success');
+          renderTelemetryPanelUI();
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 2000, maximumAge: 0 }
+      );
+    }, 2500);
+  }
+
   const isDenied = telemetryState.driverGpsHardwareState === 'permission_denied';
   const title = isDenied ? 'PERMISO DE GPS REQUERIDO' : 'GPS DEL CELULAR APAGADO';
   const subtitle = isDenied
@@ -1471,15 +1514,15 @@ export function syncDriverGpsBlockingOverlay(): void {
   const steps = isDenied
     ? `
       <div class="font-bold text-amber-400 mb-1">¿Cómo conceder el permiso?</div>
-      <div>1. Recarga la página o abre los permisos del navegador.</div>
+      <div>1. Abre la configuración del navegador o recarga la página.</div>
       <div>2. Selecciona <b>"Permitir mientras se usa la app"</b> para la Ubicación.</div>
-      <div>3. Pulsa el botón verde abajo para verificar.</div>
+      <div>3. Esta pantalla se desbloqueará sola al concederlo.</div>
     `
     : `
       <div class="font-bold text-amber-400 mb-1">¿Cómo activarlo en tu celular?</div>
       <div>1. Desliza hacia abajo la barra superior de notificaciones de tu teléfono.</div>
       <div>2. Enciende el icono de <b>Ubicación / GPS</b>.</div>
-      <div>3. Pulsa el botón verde abajo para verificar la conexión.</div>
+      <div>3. <b>No salgas de la página</b>: se detectará automáticamente en segundos.</div>
     `;
 
   overlay.innerHTML = `
@@ -1491,18 +1534,23 @@ export function syncDriverGpsBlockingOverlay(): void {
         GPS Inactivo
       </span>
       <h2 class="text-lg font-black text-white mb-1.5 leading-tight">${title}</h2>
-      <p class="text-xs text-slate-300 mb-4 leading-relaxed">${subtitle}</p>
+      <p class="text-xs text-slate-300 mb-3 leading-relaxed">${subtitle}</p>
 
-      <div class="p-3.5 rounded-2xl bg-white/5 border border-white/10 text-xs text-slate-200 text-left w-full mb-5 space-y-1.5">
+      <div class="flex items-center justify-center gap-2 py-1.5 px-3.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold mb-3.5 w-full">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0"></span>
+        <span class="truncate">Detectando señal GPS automáticamente...</span>
+      </div>
+
+      <div class="p-3.5 rounded-2xl bg-white/5 border border-white/10 text-xs text-slate-200 text-left w-full mb-4 space-y-1.5">
         ${steps}
       </div>
 
       <div class="w-full space-y-2">
         <button type="button" onclick="window.retryDriverGpsActivation && window.retryDriverGpsActivation()" class="w-full py-3.5 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm shadow-xl shadow-emerald-600/30 transition active:scale-95 cursor-pointer flex items-center justify-center gap-2">
-          <span>🟢</span> Ya encendí el GPS / Validar Conexión
+          <span>🟢</span> Validar Conexión Ahora
         </button>
 
-        <button type="button" onclick="const el = document.getElementById('driverGpsBlockedOverlay'); if (el) el.remove();" class="w-full py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 font-semibold text-xs transition cursor-pointer">
+        <button type="button" onclick="if (window.dismissDriverGpsOverlay) window.dismissDriverGpsOverlay(); else { const el = document.getElementById('driverGpsBlockedOverlay'); if (el) el.remove(); }" class="w-full py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 font-semibold text-xs transition cursor-pointer">
           👁️ Ver paradas y mapa (Solo Lectura)
         </button>
       </div>
@@ -1510,6 +1558,15 @@ export function syncDriverGpsBlockingOverlay(): void {
       <p class="text-[10px] text-slate-400 mt-3">Ruta ${telemetryState.driverSelectedRouteId + 1} · Camión ${telemetryState.driverPlate}</p>
     </div>
   `;
+}
+
+export function dismissDriverGpsOverlay(): void {
+  if (driverGpsOverlayAutoPoller) {
+    clearInterval(driverGpsOverlayAutoPoller);
+    driverGpsOverlayAutoPoller = null;
+  }
+  const el = document.getElementById('driverGpsBlockedOverlay');
+  if (el) el.remove();
 }
 
 export function retryDriverGpsActivation(): void {
@@ -1529,6 +1586,11 @@ export function retryDriverGpsActivation(): void {
         heading: pos.coords.heading,
         accuracy: pos.coords.accuracy
       };
+
+      if (driverGpsOverlayAutoPoller) {
+        clearInterval(driverGpsOverlayAutoPoller);
+        driverGpsOverlayAutoPoller = null;
+      }
 
       const overlay = document.getElementById('driverGpsBlockedOverlay');
       if (overlay) overlay.remove();
@@ -1551,6 +1613,8 @@ export function startDriverGpsHardwareWatchdog(): void {
   driverGpsHardwareWatchdogId = setInterval(() => {
     if (!telemetryState.isDriverExclusiveMode) return;
     if (!('geolocation' in navigator)) return;
+    // Evitar doble sondeo simultáneo mientras la pantalla de bloqueo ya consulta el GPS
+    if (driverGpsOverlayAutoPoller) return;
 
     navigator.geolocation.getCurrentPosition(
       (_pos) => {
@@ -1881,6 +1945,9 @@ function executeToggleDriverStop(stopId: number): void {
     addDriverLogEvent(`✓ Entregado cliente: ${clientLabel}`, 'en_ruta');
     toast(`✅ Pedido marcado como ENTREGADO: ${clientLabel}`, 'success');
 
+    // Guardar inmediatamente en almacenamiento local persistente
+    saveDriverCompletedStopsToLocal(rId, telemetryState.driverCompletedStops);
+
     // Si ya entregó todos los clientes de la ruta, pasar a Fin de Ruta automáticamente
     if (stops.length > 0 && telemetryState.driverCompletedStops.size >= stops.length) {
       setDriverOperationalStatus('completado');
@@ -1896,6 +1963,9 @@ function executeToggleDriverStop(stopId: number): void {
       }
     }
   }
+
+  // Guardar inmediatamente en almacenamiento local persistente
+  saveDriverCompletedStopsToLocal(rId, telemetryState.driverCompletedStops);
 
   const payload = buildDriverTelemetrySnapshot();
   telemetryState.driverPacketsSent += 1;
@@ -2168,8 +2238,17 @@ export function renderTelemetryPanelUI(): void {
   }
 
   // 2. Contadores en la vista Oficina
-  const trucksList = Array.from(telemetryState.trucks.values());
+  purgeStaleTelemetryRecords();
+  const plannedRouteIds = new Set((S.routes || []).map((r: any) => r.id));
   const now = Date.now();
+  const maxAgeMs = 14 * 60 * 60 * 1000;
+
+  const trucksList = Array.from(telemetryState.trucks.values()).filter(t => {
+    if (t.updatedAt && (now - t.updatedAt) > maxAgeMs) return false;
+    if (telemetryState.isDriverExclusiveMode) return t.routeId === telemetryState.driverSelectedRouteId;
+    return plannedRouteIds.size > 0 && plannedRouteIds.has(t.routeId);
+  });
+
   const isTruckActiveGps = (t: TruckTelemetry) => (now - (t.updatedAt || 0)) <= 35000;
   const inRouteCount = trucksList.filter(t => t.status === 'en_ruta' && isTruckActiveGps(t)).length;
   const deliveringCount = trucksList.filter(t => t.status === 'entregando').length;
@@ -2653,12 +2732,17 @@ export function renderTelemetryPanelUI(): void {
             <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate">📍 ${esc(nextAddrLabel)}</div>
           </div>
           ${nextStop ? `
-            <div class="grid grid-cols-2 gap-1.5">
-              <a href="${getGoogleMapsNavigationUrl(nextStop)}" target="_blank" rel="noopener noreferrer" class="min-h-[44px] py-2 px-2.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition shadow-xs">
-                <span>🧭</span><span>Navegar GPS</span>
-              </a>
-              <button type="button" onclick="window.setDriverOperationalStatus('entregando')" class="min-h-[40px] py-2 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] flex items-center justify-center gap-1 transition${lockSuffix}">
-                <span>${locked ? '🔒' : '📦'}</span><span>Llegué al Cliente</span>
+            <div class="space-y-1.5 pt-0.5">
+              <div class="grid grid-cols-2 gap-1.5">
+                <a href="${getGoogleMapsNavigationUrl(nextStop)}" target="_blank" rel="noopener noreferrer" class="min-h-[42px] py-2 px-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/60 font-black text-[11px] flex items-center justify-center gap-1.5 transition shadow-xs" title="Navegar con Google Maps">
+                  <span>🗺️</span><span>Google Maps</span>
+                </a>
+                <a href="${getWazeNavigationUrl(nextStop)}" target="_blank" rel="noopener noreferrer" class="min-h-[42px] py-2 px-2.5 rounded-xl bg-cyan-50 dark:bg-cyan-950/40 hover:bg-cyan-100 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/60 font-black text-[11px] flex items-center justify-center gap-1.5 transition shadow-xs" title="Navegar con Waze (Tráfico y cámaras)">
+                  <span>🚗</span><span>Waze</span>
+                </a>
+              </div>
+              <button type="button" onclick="window.setDriverOperationalStatus('entregando')" class="w-full min-h-[42px] py-2 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition shadow-sm${lockSuffix}">
+                <span>${locked ? '🔒' : '📦'}</span><span>Llegué al Cliente / Descargando</span>
               </button>
             </div>
           ` : ''}
@@ -2770,9 +2854,12 @@ export function renderTelemetryPanelUI(): void {
               </div>
               <div class="text-[10px] text-slate-500 dark:text-slate-400 truncate pl-6 mt-0.5">📍 ${esc(d.direccion)} (${esc(d.ciudad)})</div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <a href="${getGoogleMapsNavigationUrl(d)}" target="_blank" rel="noopener noreferrer" class="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center justify-center gap-1" title="Navegar con Google Maps hacia este cliente">
-                <span>🧭</span><span class="hidden sm:inline">GPS</span>
+            <div class="flex items-center gap-1 shrink-0">
+              <a href="${getGoogleMapsNavigationUrl(d)}" target="_blank" rel="noopener noreferrer" class="min-h-[36px] px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold flex items-center justify-center gap-1" title="Navegar con Google Maps">
+                <span>🗺️</span><span class="hidden sm:inline">Maps</span>
+              </a>
+              <a href="${getWazeNavigationUrl(d)}" target="_blank" rel="noopener noreferrer" class="min-h-[36px] px-2 py-1 rounded-lg bg-cyan-50 dark:bg-cyan-950/60 hover:bg-cyan-100 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 text-[11px] font-bold flex items-center justify-center gap-1" title="Navegar con Waze">
+                <span>🚗</span><span class="hidden sm:inline">Waze</span>
               </a>
               <button type="button" onclick="window.toggleDriverStopCompleted(${d.id})" class="min-h-[36px] px-2.5 py-1.5 rounded-lg text-[10px] font-extrabold ${
                 done
@@ -2944,6 +3031,18 @@ export function initTelemetrySystem(): void {
   const rutaParam = params.get('ruta');
   const placaParam = params.get('placa');
 
+  // Inicializar sesión Firebase Auth (anónima para choferes o renovación JWT para oficina)
+  if (isFirebaseAuthConfigured()) {
+    getValidFirebaseIdToken(modo === 'conductor')
+      .then((tok) => {
+        if (tok) {
+          startFirebaseTokenAutoRefresh();
+          pullTelemetryFromCloud();
+        }
+      })
+      .catch(() => {});
+  }
+
   if (rutaParam) {
     const rIdx = Math.max(0, (parseInt(rutaParam, 10) || 1) - 1);
     telemetryState.driverSelectedRouteId = rIdx;
@@ -3048,7 +3147,18 @@ if (typeof window !== 'undefined') {
   (window as any).pullTelemetryFromCloud = pullTelemetryFromCloud;
   (window as any).syncActiveRoutesFromCloud = syncActiveRoutesFromCloud;
   (window as any).getGoogleMapsNavigationUrl = getGoogleMapsNavigationUrl;
+  (window as any).getWazeNavigationUrl = getWazeNavigationUrl;
   (window as any).getFirebaseDatabaseUrl = getFirebaseDatabaseUrl;
+  (window as any).dismissDriverGpsOverlay = dismissDriverGpsOverlay;
+  (window as any).flushOfflineTelemetryQueue = () => flushOfflineTelemetryQueue(syncTruckToCloud);
+  (window as any).purgeStaleTelemetryRecords = purgeStaleTelemetryRecords;
+  (window as any).resetFirebaseCooldown = resetFirebaseCooldown;
+
+  // Manejo de reconexión y sincronización de cola offline
+  window.addEventListener('online', () => {
+    resetFirebaseCooldown();
+    flushOfflineTelemetryQueue(syncTruckToCloud);
+  });
 
   window.addEventListener('beforeunload', () => {
     if (telemetryState.isDriverExclusiveMode && telemetryState.driverIsTransmitting) {
@@ -3076,13 +3186,15 @@ if (typeof window !== 'undefined') {
               payload.statusNote = '🔴 Permiso GPS revocado en el dispositivo';
               payload.speedKmh = 0;
               sendTelemetryUpdate(payload);
+              syncDriverGpsBlockingOverlay();
               renderTelemetryPanelUI();
             }
           } else if (p.state === 'granted') {
-            if (telemetryState.driverGpsHardwareState === 'permission_denied') {
+            if (telemetryState.driverGpsHardwareState !== 'active') {
               telemetryState.driverGpsHardwareState = 'active';
               addDriverLogEvent('🟢 Permiso de GPS concedido por el conductor en el celular', telemetryState.driverStatus);
-              renderTelemetryPanelUI();
+              syncDriverGpsBlockingOverlay();
+              retryDriverGpsActivation();
             }
           }
         };

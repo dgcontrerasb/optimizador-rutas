@@ -29,7 +29,7 @@ export default defineConfig(({mode}) => {
   const localEnv = getLocalEnv();
   const googleMapsApiKey = localEnv.VITE_GOOGLE_MAPS_API_KEY || env.VITE_GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
   const firebaseDatabaseUrl = localEnv.VITE_FIREBASE_DATABASE_URL || env.VITE_FIREBASE_DATABASE_URL || process.env.VITE_FIREBASE_DATABASE_URL || '';
-  const firebaseAuthSecret = localEnv.VITE_FIREBASE_AUTH_SECRET || env.VITE_FIREBASE_AUTH_SECRET || process.env.VITE_FIREBASE_AUTH_SECRET || '';
+  const firebaseApiKey = localEnv.VITE_FIREBASE_API_KEY || env.VITE_FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
 
   return {
     plugins: [
@@ -38,7 +38,7 @@ export default defineConfig(({mode}) => {
       {
         name: 'inject-app-runtime-config',
         transformIndexHtml(html) {
-          const configScript = `<script>window.__APP_CONFIG__ = Object.freeze({ GOOGLE_MAPS_API_KEY: ${JSON.stringify(googleMapsApiKey)}, FIREBASE_DATABASE_URL: ${JSON.stringify(firebaseDatabaseUrl)}, FIREBASE_AUTH_SECRET: ${JSON.stringify(firebaseAuthSecret)} });</script>`;
+          const configScript = `<script>window.__APP_CONFIG__ = Object.freeze({ GOOGLE_MAPS_API_KEY: ${JSON.stringify(googleMapsApiKey)}, FIREBASE_DATABASE_URL: ${JSON.stringify(firebaseDatabaseUrl)}, FIREBASE_API_KEY: ${JSON.stringify(firebaseApiKey)} });</script>`;
           return html.replace('</head>', `  ${configScript}\n</head>`);
         },
       },

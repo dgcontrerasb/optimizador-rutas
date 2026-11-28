@@ -9,6 +9,7 @@ import {
   addDriverLogEvent
 } from './telemetry';
 import { getAuthenticatedUser } from './auth';
+import { getValidFirebaseIdToken, isFirebaseAuthConfigured } from './firebaseAuth';
 
 const STORAGE_KEY_PREFIX = 'rutasjamar_rutas_fijadas_';
 
@@ -104,7 +105,8 @@ export async function restoreConfirmedDailyRoutesOnStartup(): Promise<boolean> {
 
   // 2. Si no están en localStorage (por ejemplo, abrió la sesión desde otra máquina), buscar en Firebase
   if (!routes || !routes.length) {
-    const cloudUrl = buildFirebaseUrl(`/rutas_activas/${today}.json`);
+    const token = isFirebaseAuthConfigured() ? await getValidFirebaseIdToken(false) : undefined;
+    const cloudUrl = buildFirebaseUrl(`/rutas_activas/${today}.json`, token);
     if (cloudUrl) {
       try {
         const res = await fetch(cloudUrl);
@@ -154,6 +156,9 @@ export async function restoreConfirmedDailyRoutesOnStartup(): Promise<boolean> {
     return true;
   }
 
+  // Si no hay rutas oficiales hoy y la sesión arranca limpia, asegurar mapa sin marcadores residuales
+  renderTelemetryOnMap();
+  renderTelemetryPanelUI();
   return false;
 }
 

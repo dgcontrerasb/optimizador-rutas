@@ -1,3 +1,11 @@
+import {
+  clearFirebaseAuthSession,
+  getFirebaseStaffUserLabel,
+  hasValidFirebaseStaffSession,
+  isFirebaseAuthConfigured,
+  signInWithEmailPassword
+} from './firebaseAuth';
+
 const AUTH_SALT = 'cendis-siberia-tms-2026-v1';
 const SESSION_STORAGE_KEY = 'rutasjamar_auth_session_v1';
 const SESSION_TOKEN_VALUE = 'cendis_siberia_verified_session_d87224df';
@@ -328,7 +336,72 @@ export function verifyCredentials(username: string, password: string): boolean {
   return verifyCredentialsWithDetails(username, password).success;
 }
 
+/**
+ * Autenticación principal del personal Cendis:
+ * - Si VITE_FIREBASE_API_KEY está configurada: valida correo y contraseña contra Firebase Auth (JWT real).
+ * - Si aún no se ha configurado Firebase Auth (solo desarrollo local): usa respaldo local.
+ */
+export async function authenticateUserAsync(
+  usernameOrEmail: string,
+  password: string,
+  rememberMe: boolean = true
+): Promise<{ success: boolean; user?: string; error?: string }> {
+  const lockout = getLoginLockoutStatus();
+  if (lockout.locked) {
+    return {
+      success: false,
+      error: `Demasiados intentos fallidos. Acceso bloqueado temporalmente por ${lockout.remainingMinutes} minuto(s).`
+    };
+  }
+
+  const cleanInput = String(usernameOrEmail || '').trim();
+  const rawPass = String(password || '').trim();
+  if (!cleanInput || !rawPass) {
+    return { success: false, error: 'Por favor ingresa tu correo/usuario y contraseña.' };
+  }
+
+  if (isFirebaseAuthConfigured()) {
+    let targetEmail = cleanInput;
+    if (!targetEmail.includes('@')) {
+      const lower = targetEmail.toLowerCase();
+      const jefeEmail = (import.meta as any).env?.VITE_JEFE_EMAIL || '';
+      const coordEmail = (import.meta as any).env?.VITE_COORD_EMAIL || '';
+      if ((lower === 'jefe cendis' || lower === 'jefecendis') && jefeEmail) {
+        targetEmail = jefeEmail;
+      } else if (lower === 'coordinador' && coordEmail) {
+        targetEmail = coordEmail;
+      } else {
+        return {
+          success: false,
+          error: 'Ingresa tu correo electrónico registrado en Firebase Auth (ej. coordinador@empresa.com).'
+        };
+      }
+    }
+
+    const fbRes = await signInWithEmailPassword(targetEmail, rawPass, rememberMe);
+    if (fbRes.success) {
+      resetFailedLoginAttempts();
+      return { success: true, user: fbRes.user || 'Coordinador' };
+    }
+
+    recordFailedLoginAttempt();
+    return { success: false, error: fbRes.error };
+  }
+
+  // Respaldo solo cuando VITE_FIREBASE_API_KEY no está configurada
+  const localRes = verifyCredentialsWithDetails(cleanInput, rawPass);
+  if (localRes.success) {
+    persistAuthenticatedSession(rememberMe, localRes.user || 'Coordinador');
+  }
+  return localRes;
+}
+
 export function isSessionAuthenticated(): boolean {
+  // Cuando Firebase Auth está configurado, exigir JWT real de Firebase (nunca aceptar token fijo en localStorage)
+  if (isFirebaseAuthConfigured()) {
+    return hasValidFirebaseStaffSession();
+  }
+
   const now = Date.now();
   const checkToken = (raw: string | null): boolean => {
     if (!raw) return false;
@@ -374,6 +447,8 @@ export function persistAuthenticatedSession(rememberMe: boolean, userName: strin
 }
 
 export function getAuthenticatedUser(): string {
+  const fbUser = getFirebaseStaffUserLabel();
+  if (fbUser) return fbUser;
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY) || window.localStorage.getItem(SESSION_STORAGE_KEY);
     if (raw) {
@@ -385,6 +460,7 @@ export function getAuthenticatedUser(): string {
 }
 
 export function clearAuthenticatedSession(): void {
+  clearFirebaseAuthSession();
   try {
     window.localStorage.removeItem(SESSION_STORAGE_KEY);
   } catch {}
@@ -509,7 +585,7 @@ export function persistDriverSession(routeId: number, dateKey?: string): void {
 export function verifyDriverPin(
   routeId: number,
   enteredPin: string,
-  plate: string = '',
+  _plate: string = '',
   dateKey?: string
 ): boolean {
   const cleanPin = String(enteredPin || '').trim();
@@ -517,20 +593,6 @@ export function verifyDriverPin(
 
   const validPin = getRouteDailyPin(routeId, dateKey);
   if (cleanPin === validPin) {
-    persistDriverSession(routeId, dateKey);
-    return true;
-  }
-
-  // También se admite como comodín de respaldo los números de la placa asignada (ej. 101)
-  const plateDigits = plate.replace(/\D/g, '');
-  if (plateDigits && cleanPin === plateDigits) {
-    persistDriverSession(routeId, dateKey);
-    return true;
-  }
-
-  // Por si el chofer ingresa los últimos 3 dígitos de la placa o ruta directa
-  const expectedDefaultDigits = String(101 + routeId);
-  if (cleanPin === expectedDefaultDigits) {
     persistDriverSession(routeId, dateKey);
     return true;
   }

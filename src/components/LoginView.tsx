@@ -11,8 +11,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import {
-  verifyCredentialsWithDetails,
-  persistAuthenticatedSession,
+  authenticateUserAsync,
   getLoginLockoutStatus,
   resetPasswordWithMasterKey,
   openWhatsAppRecovery
@@ -58,7 +57,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   const isOpening = curtainState === 'opening';
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
 
@@ -69,22 +68,24 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
 
     if (!username.trim() || !password.trim()) {
-      setErrorMsg('Por favor ingresa tu usuario y contraseña operativa.');
+      setErrorMsg('Por favor ingresa tu correo/usuario y contraseña operativa.');
       return;
     }
 
     setIsSubmitting(true);
-    setTimeout(() => {
-      const result = verifyCredentialsWithDetails(username, password);
+    try {
+      const result = await authenticateUserAsync(username, password, rememberMe);
       if (result.success) {
-        persistAuthenticatedSession(rememberMe, result.user || 'Coordinador');
         setIsSubmitting(false);
         onLoginSuccess();
       } else {
         setIsSubmitting(false);
-        setErrorMsg(result.error || 'Credenciales inválidas. Verifica tu usuario y contraseña de coordinador.');
+        setErrorMsg(result.error || 'Credenciales inválidas. Verifica tu correo y contraseña de coordinador.');
       }
-    }, 150);
+    } catch {
+      setIsSubmitting(false);
+      setErrorMsg('No se pudo completar la autenticación. Intenta nuevamente.');
+    }
   };
 
   const handleMasterResetSubmit = (e: React.FormEvent) => {
