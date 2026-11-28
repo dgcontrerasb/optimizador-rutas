@@ -218,7 +218,7 @@ export function syncTruckToCloud(truck: TruckTelemetry): void {
 
   const cachedToken = getCachedFirebaseIdToken();
   if (!cachedToken && isFirebaseAuthConfigured()) {
-    getValidFirebaseIdToken(true)
+    getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
       .then(tok => doPut(tok))
       .catch(() => enqueueOfflineTelemetry(truck));
     return;
@@ -230,7 +230,7 @@ export function syncTruckToCloud(truck: TruckTelemetry): void {
 export async function pullTelemetryFromCloud(): Promise<void> {
   const today = getTodayDateKey();
   const token = isFirebaseAuthConfigured()
-    ? await getValidFirebaseIdToken(true)
+    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
     : undefined;
   const targetUrl = buildFirebaseUrl(`/telemetria/${today}.json`, token);
   if (!targetUrl) return;
@@ -289,7 +289,7 @@ export async function pullTelemetryFromCloud(): Promise<void> {
 export async function syncActiveRoutesFromCloud(targetDate?: string): Promise<boolean> {
   const dateKey = targetDate || getTodayDateKey();
   const token = isFirebaseAuthConfigured()
-    ? await getValidFirebaseIdToken(true)
+    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
     : undefined;
   const routesUrl = buildFirebaseUrl(`/rutas_activas/${dateKey}.json`, token);
   if (!routesUrl) return false;
@@ -830,7 +830,7 @@ export function publishRoutesToTelemetryServer(): void {
 
   const cachedTok = getCachedFirebaseIdToken();
   if (!cachedTok && isFirebaseAuthConfigured()) {
-    getValidFirebaseIdToken(true).then(tok => putRoutes(tok)).catch(() => {});
+    getValidFirebaseIdToken(false).then(tok => putRoutes(tok)).catch(() => {});
   } else {
     putRoutes(cachedTok || undefined);
   }
@@ -3039,9 +3039,9 @@ export function initTelemetrySystem(): void {
   const rutaParam = params.get('ruta');
   const placaParam = params.get('placa');
 
-  // Inicializar sesión Firebase Auth anónima automática (auth != null en RTDB) tanto para oficina como choferes
+  // Inicializar sesión Firebase Auth: anónima para choferes (?modo=conductor) o renovación JWT para oficina
   if (isFirebaseAuthConfigured()) {
-    getValidFirebaseIdToken(true)
+    getValidFirebaseIdToken(modo === 'conductor')
       .then((tok) => {
         if (tok) {
           startFirebaseTokenAutoRefresh();

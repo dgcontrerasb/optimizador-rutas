@@ -138,9 +138,15 @@ export async function signInWithEmailPassword(
     }
 
     const expiresInSec = Number(data.expiresIn) || 3600;
+    const rawEmail = String(data.email || email.trim()).toLowerCase();
+    const alias = rawEmail.split('@')[0] || 'coordinador';
     const displayLabel =
       data.displayName ||
-      (String(data.email || '').toLowerCase().includes('jefe') ? 'Jefe Cendis' : data.email || 'Coordinador');
+      (alias === 'jefecendis' || alias.includes('jefe')
+        ? 'Jefe Cendis'
+        : alias === 'coordinador'
+          ? 'Coordinador'
+          : alias.replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()));
 
     persistSession({
       idToken: data.idToken,

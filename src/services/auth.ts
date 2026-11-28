@@ -1,8 +1,28 @@
 import {
   clearFirebaseAuthSession,
-  getValidFirebaseIdToken,
-  isFirebaseAuthConfigured
+  getFirebaseStaffUserLabel,
+  hasValidFirebaseStaffSession,
+  isFirebaseAuthConfigured,
+  signInWithEmailPassword
 } from './firebaseAuth';
+
+const INTERNAL_AUTH_DOMAIN = 'cendis.jamar.local';
+
+/**
+ * Convierte un usuario corto operativo (ej. "Jefe Cendis", "jefecendis", "coordinador", "coord.carlos")
+ * en el identificador interno de Firebase Auth ("jefecendis@cendis.jamar.local") de forma invisible.
+ */
+export function resolveOperationalUsernameToFirebaseEmail(username: string): string {
+  const clean = String(username || '').trim();
+  if (clean.includes('@')) return clean.toLowerCase();
+  const normalizedAlias = clean
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/[^a-z0-9._-]/g, '');
+  return `${normalizedAlias}@${INTERNAL_AUTH_DOMAIN}`;
+}
 
 const AUTH_SALT = 'cendis-siberia-tms-2026-v1';
 const SESSION_STORAGE_KEY = 'rutasjamar_auth_session_v1';
@@ -335,27 +355,60 @@ export function verifyCredentials(username: string, password: string): boolean {
 }
 
 /**
- * Autenticación del personal Cendis con los usuarios y contraseñas oficiales
- * (Jefe Cendis / Coordinador), conectando en segundo plano sesión Firebase Auth anónima
- * para firmar las peticiones a Realtime Database sin exponer secretos de admin.
+ * Autenticación del personal Cendis:
+ * - El usuario escribe únicamente su usuario corto (ej. "jefecendis" o "coordinador") y contraseña.
+ * - Si VITE_FIREBASE_API_KEY está configurada: agrega el dominio interno invisible "@cendis.jamar.local"
+ *   y valida directamente en el servidor de Firebase Auth (JWT real, sin contraseñas en el navegador).
+ * - Si aún no hay VITE_FIREBASE_API_KEY (solo desarrollo local sin nube): usa respaldo local.
  */
 export async function authenticateUserAsync(
   username: string,
   password: string,
   rememberMe: boolean = true
 ): Promise<{ success: boolean; user?: string; error?: string }> {
-  const res = verifyCredentialsWithDetails(username, password);
+  const lockout = getLoginLockoutStatus();
+  if (lockout.locked) {
+    return {
+      success: false,
+      error: `Demasiados intentos fallidos. Acceso bloqueado temporalmente por ${lockout.remainingMinutes} minuto(s).`
+    };
+  }
+
+  const cleanUser = String(username || '').trim();
+  const rawPass = String(password || '').trim();
+  if (!cleanUser || !rawPass) {
+    return { success: false, error: 'Por favor ingresa tu usuario y contraseña operativa.' };
+  }
+
+  if (isFirebaseAuthConfigured()) {
+    const internalEmail = resolveOperationalUsernameToFirebaseEmail(cleanUser);
+    const fbRes = await signInWithEmailPassword(internalEmail, rawPass, rememberMe);
+    if (fbRes.success) {
+      resetFailedLoginAttempts();
+      return { success: true, user: fbRes.user || 'Coordinador' };
+    }
+    recordFailedLoginAttempt();
+    return {
+      success: false,
+      error: fbRes.error?.includes('Correo o contraseña')
+        ? 'Usuario o contraseña inválidos. Verifica tus credenciales.'
+        : fbRes.error
+    };
+  }
+
+  const res = verifyCredentialsWithDetails(cleanUser, rawPass);
   if (res.success) {
     persistAuthenticatedSession(rememberMe, res.user || 'Coordinador');
-    if (isFirebaseAuthConfigured()) {
-      // Obtener JWT real de Firebase Auth (auth != null) de forma transparente
-      await getValidFirebaseIdToken(true).catch(() => null);
-    }
   }
   return res;
 }
 
 export function isSessionAuthenticated(): boolean {
+  // Con Firebase Auth configurado, exigir sesión JWT real de personal (nunca aceptar token fijo en localStorage)
+  if (isFirebaseAuthConfigured()) {
+    return hasValidFirebaseStaffSession();
+  }
+
   const now = Date.now();
   const checkToken = (raw: string | null): boolean => {
     if (!raw) return false;
@@ -401,6 +454,8 @@ export function persistAuthenticatedSession(rememberMe: boolean, userName: strin
 }
 
 export function getAuthenticatedUser(): string {
+  const fbUser = getFirebaseStaffUserLabel();
+  if (fbUser) return fbUser;
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY) || window.localStorage.getItem(SESSION_STORAGE_KEY);
     if (raw) {
