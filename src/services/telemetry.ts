@@ -218,7 +218,7 @@ export function syncTruckToCloud(truck: TruckTelemetry): void {
 
   const cachedToken = getCachedFirebaseIdToken();
   if (!cachedToken && isFirebaseAuthConfigured()) {
-    getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+    getValidFirebaseIdToken(true)
       .then(tok => doPut(tok))
       .catch(() => enqueueOfflineTelemetry(truck));
     return;
@@ -230,7 +230,7 @@ export function syncTruckToCloud(truck: TruckTelemetry): void {
 export async function pullTelemetryFromCloud(): Promise<void> {
   const today = getTodayDateKey();
   const token = isFirebaseAuthConfigured()
-    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+    ? await getValidFirebaseIdToken(true)
     : undefined;
   const targetUrl = buildFirebaseUrl(`/telemetria/${today}.json`, token);
   if (!targetUrl) return;
@@ -289,7 +289,7 @@ export async function pullTelemetryFromCloud(): Promise<void> {
 export async function syncActiveRoutesFromCloud(targetDate?: string): Promise<boolean> {
   const dateKey = targetDate || getTodayDateKey();
   const token = isFirebaseAuthConfigured()
-    ? await getValidFirebaseIdToken(telemetryState.isDriverExclusiveMode)
+    ? await getValidFirebaseIdToken(true)
     : undefined;
   const routesUrl = buildFirebaseUrl(`/rutas_activas/${dateKey}.json`, token);
   if (!routesUrl) return false;
@@ -814,8 +814,9 @@ export function publishRoutesToTelemetryServer(): void {
   }));
 
   // Sincronizar rutas activas en Firebase para que los celulares de los conductores las descarguen
-  const targetUrl = buildFirebaseUrl(`/rutas_activas/${getTodayDateKey()}.json`);
-  if (targetUrl) {
+  const putRoutes = (token?: string | null) => {
+    const targetUrl = buildFirebaseUrl(`/rutas_activas/${getTodayDateKey()}.json`, token);
+    if (!targetUrl) return;
     fetch(targetUrl, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -825,6 +826,13 @@ export function publishRoutesToTelemetryServer(): void {
         if (!r.ok) handleFirebaseResponseStatus(r.status);
       })
       .catch(() => {});
+  };
+
+  const cachedTok = getCachedFirebaseIdToken();
+  if (!cachedTok && isFirebaseAuthConfigured()) {
+    getValidFirebaseIdToken(true).then(tok => putRoutes(tok)).catch(() => {});
+  } else {
+    putRoutes(cachedTok || undefined);
   }
 
   if (wsClient && wsClient.readyState === WebSocket.OPEN) {
@@ -3031,9 +3039,9 @@ export function initTelemetrySystem(): void {
   const rutaParam = params.get('ruta');
   const placaParam = params.get('placa');
 
-  // Inicializar sesión Firebase Auth (anónima para choferes o renovación JWT para oficina)
+  // Inicializar sesión Firebase Auth anónima automática (auth != null en RTDB) tanto para oficina como choferes
   if (isFirebaseAuthConfigured()) {
-    getValidFirebaseIdToken(modo === 'conductor')
+    getValidFirebaseIdToken(true)
       .then((tok) => {
         if (tok) {
           startFirebaseTokenAutoRefresh();

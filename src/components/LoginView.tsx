@@ -68,7 +68,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
 
     if (!username.trim() || !password.trim()) {
-      setErrorMsg('Por favor ingresa tu correo/usuario y contraseña operativa.');
+      setErrorMsg('Por favor ingresa tu usuario y contraseña operativa.');
       return;
     }
 
@@ -80,7 +80,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         onLoginSuccess();
       } else {
         setIsSubmitting(false);
-        setErrorMsg(result.error || 'Credenciales inválidas. Verifica tu correo y contraseña de coordinador.');
+        setErrorMsg(result.error || 'Credenciales inválidas. Verifica tu usuario y contraseña de coordinador.');
       }
     } catch {
       setIsSubmitting(false);

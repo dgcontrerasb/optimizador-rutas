@@ -105,7 +105,7 @@ export async function restoreConfirmedDailyRoutesOnStartup(): Promise<boolean> {
 
   // 2. Si no están en localStorage (por ejemplo, abrió la sesión desde otra máquina), buscar en Firebase
   if (!routes || !routes.length) {
-    const token = isFirebaseAuthConfigured() ? await getValidFirebaseIdToken(false) : undefined;
+    const token = isFirebaseAuthConfigured() ? await getValidFirebaseIdToken(true) : undefined;
     const cloudUrl = buildFirebaseUrl(`/rutas_activas/${today}.json`, token);
     if (cloudUrl) {
       try {

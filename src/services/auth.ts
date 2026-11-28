@@ -1,9 +1,7 @@
 import {
   clearFirebaseAuthSession,
-  getFirebaseStaffUserLabel,
-  hasValidFirebaseStaffSession,
-  isFirebaseAuthConfigured,
-  signInWithEmailPassword
+  getValidFirebaseIdToken,
+  isFirebaseAuthConfigured
 } from './firebaseAuth';
 
 const AUTH_SALT = 'cendis-siberia-tms-2026-v1';
@@ -337,71 +335,27 @@ export function verifyCredentials(username: string, password: string): boolean {
 }
 
 /**
- * Autenticación principal del personal Cendis:
- * - Si VITE_FIREBASE_API_KEY está configurada: valida correo y contraseña contra Firebase Auth (JWT real).
- * - Si aún no se ha configurado Firebase Auth (solo desarrollo local): usa respaldo local.
+ * Autenticación del personal Cendis con los usuarios y contraseñas oficiales
+ * (Jefe Cendis / Coordinador), conectando en segundo plano sesión Firebase Auth anónima
+ * para firmar las peticiones a Realtime Database sin exponer secretos de admin.
  */
 export async function authenticateUserAsync(
-  usernameOrEmail: string,
+  username: string,
   password: string,
   rememberMe: boolean = true
 ): Promise<{ success: boolean; user?: string; error?: string }> {
-  const lockout = getLoginLockoutStatus();
-  if (lockout.locked) {
-    return {
-      success: false,
-      error: `Demasiados intentos fallidos. Acceso bloqueado temporalmente por ${lockout.remainingMinutes} minuto(s).`
-    };
-  }
-
-  const cleanInput = String(usernameOrEmail || '').trim();
-  const rawPass = String(password || '').trim();
-  if (!cleanInput || !rawPass) {
-    return { success: false, error: 'Por favor ingresa tu correo/usuario y contraseña.' };
-  }
-
-  if (isFirebaseAuthConfigured()) {
-    let targetEmail = cleanInput;
-    if (!targetEmail.includes('@')) {
-      const lower = targetEmail.toLowerCase();
-      const jefeEmail = (import.meta as any).env?.VITE_JEFE_EMAIL || '';
-      const coordEmail = (import.meta as any).env?.VITE_COORD_EMAIL || '';
-      if ((lower === 'jefe cendis' || lower === 'jefecendis') && jefeEmail) {
-        targetEmail = jefeEmail;
-      } else if (lower === 'coordinador' && coordEmail) {
-        targetEmail = coordEmail;
-      } else {
-        return {
-          success: false,
-          error: 'Ingresa tu correo electrónico registrado en Firebase Auth (ej. coordinador@empresa.com).'
-        };
-      }
+  const res = verifyCredentialsWithDetails(username, password);
+  if (res.success) {
+    persistAuthenticatedSession(rememberMe, res.user || 'Coordinador');
+    if (isFirebaseAuthConfigured()) {
+      // Obtener JWT real de Firebase Auth (auth != null) de forma transparente
+      await getValidFirebaseIdToken(true).catch(() => null);
     }
-
-    const fbRes = await signInWithEmailPassword(targetEmail, rawPass, rememberMe);
-    if (fbRes.success) {
-      resetFailedLoginAttempts();
-      return { success: true, user: fbRes.user || 'Coordinador' };
-    }
-
-    recordFailedLoginAttempt();
-    return { success: false, error: fbRes.error };
   }
-
-  // Respaldo solo cuando VITE_FIREBASE_API_KEY no está configurada
-  const localRes = verifyCredentialsWithDetails(cleanInput, rawPass);
-  if (localRes.success) {
-    persistAuthenticatedSession(rememberMe, localRes.user || 'Coordinador');
-  }
-  return localRes;
+  return res;
 }
 
 export function isSessionAuthenticated(): boolean {
-  // Cuando Firebase Auth está configurado, exigir JWT real de Firebase (nunca aceptar token fijo en localStorage)
-  if (isFirebaseAuthConfigured()) {
-    return hasValidFirebaseStaffSession();
-  }
-
   const now = Date.now();
   const checkToken = (raw: string | null): boolean => {
     if (!raw) return false;
@@ -447,8 +401,6 @@ export function persistAuthenticatedSession(rememberMe: boolean, userName: strin
 }
 
 export function getAuthenticatedUser(): string {
-  const fbUser = getFirebaseStaffUserLabel();
-  if (fbUser) return fbUser;
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY) || window.localStorage.getItem(SESSION_STORAGE_KEY);
     if (raw) {
